@@ -33,6 +33,8 @@ jobs:
           from subprocess import check_call as run
           run(["curl", "-fsSL", "--retry", "4", "https://codeload.github.com/fxfall/ZWRT/tar.gz/" + os.environ["SOURCE"], "-o", "source.tgz"])
           run(["tar", "-xzf", "source.tgz", "--strip-components=1"])
+          # Source archives have no Git metadata. APK needs a hexadecimal revision suffix.
+          Path("version").write_text("r0-" + os.environ["SOURCE"][:7] + "\n")
           run(["./scripts/feeds", "update", "-a"])
           run(["./scripts/feeds", "install", "-a"])
           # The pinned feeds have recursive Kconfig dependencies in these unused packages.
