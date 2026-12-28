@@ -8,6 +8,8 @@ jobs:
     timeout-minutes: 350
     env:
       SOURCE: 770b9f0ccf82e83901a3110f8c9611e4d631b44c
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
       DEBIAN_FRONTEND: noninteractive
     steps:
       - name: Prepare runner
@@ -47,6 +49,8 @@ jobs:
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_TARGET_ROOTFS_SQUASHFS=y
           CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
           """
           config.write_text(requested)
           run(["make", "defconfig"])
@@ -54,6 +58,36 @@ jobs:
           missing = required.difference(config.read_text().splitlines())
           if missing:
               raise SystemExit(f"Missing options: {missing}")
+
+      - name: Restore source downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: downloads
+        with:
+          path: dl
+          key: dl-f7005mv3-${{ env.SOURCE }}-${{ hashFiles('.config', 'feeds.conf.default') }}
+          restore-keys: dl-f7005mv3-
+
+      - name: Restore build tools and compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+            .ccache
+          key: build-v1-ubuntu24-${{ runner.arch }}-f7005mv3-${{ env.SOURCE }}-${{ hashFiles('.config', 'feeds.conf.default') }}
+
+      - name: Download and verify sources
+        shell: python3 {0}
+        run: |
+          import subprocess
+          subprocess.check_call(["make", "-j6", "download"])
+
+      - name: Save downloads before compilation
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dl
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
 
       - name: Compile and validate images
         shell: python3 {0}
@@ -63,8 +97,8 @@ jobs:
           import tarfile
           from pathlib import Path
           from subprocess import check_call as run
-          run(["make", "-j6", "download"])
           run(["make", "-j4", "world"])
+          run(["staging_dir/host/bin/ccache", "-s"], env=dict(os.environ, CCACHE_DIR=str(Path(".ccache").resolve())))
           dest = Path("output")
           dest.mkdir()
           for suffix in ("initramfs.itb", "squashfs-sysupgrade.bin"):
