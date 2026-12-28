@@ -1,0 +1,91 @@
+name: F7005MV3 firmware
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      SOURCE: 770b9f0ccf82e83901a3110f8c9611e4d631b44c
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Prepare runner
+        shell: python3 {0}
+        run: |
+          from subprocess import check_call as run
+          # Leave space for the cross compiler and kernel on the disposable runner.
+          run(["sudo", "rm", "-rf", "/usr/local/lib/android", "/usr/share/dotnet", "/opt/ghc", "/usr/local/.ghcup"])
+          run(["sudo", "apt-get", "-o", "Acquire::Retries=3", "update", "-qq"])
+          run(["sudo", "apt-get", "-o", "Acquire::Retries=3", "install", "-y", "--no-install-recommends",
+               *"""build-essential binutils bison flex gawk gcc-multilib g++-multilib
+                   gettext git gperf libelf-dev libncurses-dev libssl-dev libtool
+                   libz-dev python3-dev python3-setuptools python3-pyelftools
+                   file patch rsync subversion swig unzip wget curl xxd zstd
+                   bzip2 cpio time xsltproc help2man intltool libyaml-dev device-tree-compiler""".split()])
+          run(["df", "-h", "."])
+
+      - name: Configure the mobile F7005MV3 target
+        shell: python3 {0}
+        run: |
+          import os
+          from pathlib import Path
+          from subprocess import check_call as run
+          run(["curl", "-fsSL", "--retry", "4", "https://codeload.github.com/fxfall/ZWRT/tar.gz/" + os.environ["SOURCE"], "-o", "source.tgz"])
+          run(["tar", "-xzf", "source.tgz", "--strip-components=1"])
+          run(["./scripts/feeds", "update", "-a"])
+          run(["./scripts/feeds", "install", "-a"])
+          # The pinned feeds have recursive Kconfig dependencies in these unused packages.
+          for pkg in ("packages/dnsdist", "packages/knot-resolver", "packages/snort3", "packages/openappid", "luci/luci-app-weechat"):
+              (Path("package/feeds") / pkg).unlink(missing_ok=True)
+          config = Path(".config")
+          requested = """CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          """
+          config.write_text(requested)
+          run(["make", "defconfig"])
+          required = set(requested.splitlines()) | {"CONFIG_PACKAGE_luci-app-zte-pon=y", "CONFIG_PACKAGE_luci-base=y", "CONFIG_PACKAGE_ubi-utils=y"}
+          missing = required.difference(config.read_text().splitlines())
+          if missing:
+              raise SystemExit(f"Missing options: {missing}")
+
+      - name: Compile and validate images
+        shell: python3 {0}
+        run: |
+          import os
+          import shutil
+          import tarfile
+          from pathlib import Path
+          from subprocess import check_call as run
+          run(["make", "-j6", "download"])
+          run(["make", "-j4", "world"])
+          dest = Path("output")
+          dest.mkdir()
+          for suffix in ("initramfs.itb", "squashfs-sysupgrade.bin"):
+              image, = Path("bin/targets/zte/zx279133").glob(f"*-zte_f7005mv3-{suffix}")
+              if suffix.endswith(".itb"):
+                  if not 0 < image.stat().st_size <= 40 * 1024**2:
+                      raise SystemExit("Recovery image does not fit kernel2")
+                  run(["fdtget", str(image), "/configurations/config-1", "kernel"])
+              else:
+                  with tarfile.open(image) as archive:
+                      kernel, = [m for m in archive if m.name.endswith("/kernel")]
+                      if not 0 < kernel.size <= 16 * 1024**2 or not any(m.name.endswith("/root") and m.size for m in archive):
+                          raise SystemExit("Invalid sysupgrade layout")
+              shutil.copy2(image, dest)
+          shutil.copy2(".config", dest / "build.config")
+          (dest / "source.txt").write_text("https://github.com/fxfall/ZWRT/commit/" + os.environ["SOURCE"] + "\n")
+          with open(dest / "SHA256SUMS", "w") as sums:
+              run(["sha256sum", *sorted(p.name for p in dest.iterdir() if p.name != "SHA256SUMS")], cwd=dest, stdout=sums)
+          run(["sha256sum", "-c", "SHA256SUMS"], cwd=dest)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: f7005mv3-zwrt
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
